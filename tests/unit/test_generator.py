@@ -344,3 +344,11 @@ def test_patient_sex_reaches_the_prompt_as_a_word(sex, word):
 
 def test_patient_sex_defaults_to_the_word_unknown():
     assert "sex unknown" in _format_patient(PatientContext())
+
+
+def test_default_status_is_written_as_its_value():
+    # From Python 3.11 an enum member formats as "FindingStatus.NORMAL".
+    bundle = ClinicalFindings(
+        domain="demo", findings=[ClinicalFinding(name="HbA1c", value=6.1)]
+    )
+    assert _format_findings(bundle) == "- HbA1c: 6.1 [normal]"

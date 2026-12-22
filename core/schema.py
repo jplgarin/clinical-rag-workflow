@@ -94,7 +94,10 @@ class ClinicalFinding(BaseModel):
     prompt, so each must be a single line within a length limit.
     """
 
-    model_config = ConfigDict(use_enum_values=True)
+    # validate_default so a status left at its default is stored as its value
+    # too. From Python 3.11 an enum member formats as "FindingStatus.NORMAL",
+    # and that is what reached the prompt for a finding with no status given.
+    model_config = ConfigDict(use_enum_values=True, validate_default=True)
 
     name: NameText
     value: float
