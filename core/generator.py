@@ -314,6 +314,15 @@ def _data_block(tag: str, text: str, inline: bool = False) -> str:
     return f"<{tag}>{separator}{cleaned}{separator}</{tag}>"
 
 
+def render_inputs(findings: ClinicalFindings, patient: PatientContext) -> str:
+    """The findings and patient context as they are written into the prompt.
+
+    The verifier takes this as part of what the generator was given, so a
+    sentence that restates a finding is not judged against the literature.
+    """
+    return f"{_format_findings(findings)}\n{_format_patient(patient)}"
+
+
 def _format_findings(findings: ClinicalFindings) -> str:
     lines = []
     for f in findings.findings:

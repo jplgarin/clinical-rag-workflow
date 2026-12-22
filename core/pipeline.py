@@ -11,7 +11,7 @@ import logging
 import time
 from typing import TYPE_CHECKING
 
-from core.generator import ReportGenerator
+from core.generator import ReportGenerator, render_inputs
 from core.retriever import Retriever, default_queries
 from core.schema import (
     ClinicalFindings,
@@ -110,12 +110,17 @@ class ClinicalReportPipeline:
         context = ReportContext(
             patient=patient, findings=findings, report_sections=sections
         )
-        report = self.generator.generate_report(
-            context, chunks, self.adapter.get_prompt_templates()
-        )
+        templates = self.adapter.get_prompt_templates()
+        report = self.generator.generate_report(context, chunks, templates)
         logger.info("step 3 generate | %d sections written", len(report.sections))
 
-        report = self.verifier.verify_report(report)
+        # The verifier checks each claim against what the generator was given:
+        # the evidence on each section, plus the findings and the templates.
+        report = self.verifier.verify_report(
+            report,
+            inputs_text=render_inputs(findings, patient),
+            prompt_text="\n".join(templates.values()),
+        )
         logger.info("step 4 verify | %d warnings", len(report.warnings))
 
         elapsed = time.perf_counter() - started
