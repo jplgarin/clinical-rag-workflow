@@ -7,15 +7,50 @@ keeps the core pipeline reusable across domains.
 
 from __future__ import annotations
 
+import unicodedata
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    model_validator,
+)
+
+# Length limits for the free-text fields that are written into the generation
+# prompt. They bound what one finding can add to a prompt.
+MAX_NAME_CHARS = 200
+MAX_SHORT_TEXT_CHARS = 120
+
+# Unicode categories for control characters and line or paragraph separators.
+_LINE_BREAKING_CATEGORIES = frozenset({"Cc", "Zl", "Zp"})
 
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _single_line(value: str) -> str:
+    """Reject line breaks and control characters.
+
+    These fields are placed on one line of the prompt. A value that brings
+    its own line breaks could pass text off as a separate instruction.
+    """
+    if any(unicodedata.category(ch) in _LINE_BREAKING_CATEGORIES for ch in value):
+        raise ValueError("must be a single line without control characters")
+    return value
+
+
+NameText = Annotated[
+    str, StringConstraints(max_length=MAX_NAME_CHARS), AfterValidator(_single_line)
+]
+ShortText = Annotated[
+    str, StringConstraints(max_length=MAX_SHORT_TEXT_CHARS), AfterValidator(_single_line)
+]
 
 
 class FindingStatus(str, Enum):
@@ -54,16 +89,19 @@ class ClinicalFinding(BaseModel):
         confidence: Model or instrument confidence in ``[0, 1]``.
         metadata: Free-form extras an adapter wants to carry through (SHAP
             values, channel names, z-scores, and so on).
+
+    ``name``, ``unit``, ``reference_range`` and ``label`` are written into the
+    prompt, so each must be a single line within a length limit.
     """
 
     model_config = ConfigDict(use_enum_values=True)
 
-    name: str
+    name: NameText
     value: float
-    unit: Optional[str] = None
-    reference_range: Optional[str] = None
+    unit: Optional[ShortText] = None
+    reference_range: Optional[ShortText] = None
     status: FindingStatus = FindingStatus.NORMAL
-    label: Optional[str] = None
+    label: Optional[ShortText] = None
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -108,7 +146,8 @@ class PatientContext(BaseModel):
 
     age: Optional[int] = Field(default=None, ge=0, le=130)
     sex: Sex = Sex.UNKNOWN
-    age_group: Optional[str] = None
+    # Written into the prompt, hence a single line within a length limit.
+    age_group: Optional[ShortText] = None
     additional_context: dict[str, Any] = Field(default_factory=dict)
 
     model_config = ConfigDict(use_enum_values=True)
