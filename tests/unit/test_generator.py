@@ -1,6 +1,10 @@
+import importlib
+import json
+import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import anthropic
 import pytest
 
 from core.generator import (
@@ -106,26 +110,154 @@ def test_generate_report_falls_back_to_default_template(findings):
     assert len(report.sections) == 1
 
 
-def test_llm_client_calls_anthropic_messages():
-    captured = {}
+def _sdk_http_package():
+    """The HTTP package the installed SDK is built on.
 
-    def fake_create(**kwargs):
-        captured.update(kwargs)
-        return SimpleNamespace(
-            content=[SimpleNamespace(type="text", text="  hello  ")]
+    Older ``anthropic`` releases use ``httpx`` and newer ones ``httpx2``; the
+    SDK refuses a client from the other one.
+    """
+    for cls in anthropic.DefaultHttpxClient.__mro__:
+        root = cls.__module__.partition(".")[0]
+        if root in ("httpx", "httpx2"):
+            return importlib.import_module(root)
+    raise RuntimeError("could not tell which HTTP package anthropic uses")
+
+
+def sdk_client(captured, text="  hello  ", stop_reason="end_turn"):
+    """An LLMClient whose real SDK client talks to a local transport.
+
+    Nothing is stubbed on the SDK itself, so a ``messages.create`` signature
+    change fails these tests the way it would fail in production.
+    """
+    http = _sdk_http_package()
+
+    def handler(request):
+        captured["path"] = request.url.path
+        captured["body"] = json.loads(request.content)
+        return http.Response(
+            200,
+            json={
+                "id": "msg_test",
+                "type": "message",
+                "role": "assistant",
+                "model": "m",
+                "content": [{"type": "text", "text": text}] if text else [],
+                "stop_reason": stop_reason,
+                "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
         )
 
-    client = LLMClient(model="m", api_key="secret")
-    client.client.messages.create = fake_create
+    sdk = anthropic.Anthropic(
+        api_key="test-key",
+        max_retries=0,
+        http_client=http.Client(transport=http.MockTransport(handler)),
+    )
+    return LLMClient(model="m", client=sdk)
 
-    out = client.complete("sys", "user", max_tokens=10, temperature=0.2)
+
+def test_llm_client_request_goes_through_the_real_sdk():
+    captured = {}
+    out = sdk_client(captured).complete("sys", "user", max_tokens=10)
 
     assert out == "hello"
-    assert captured["model"] == "m"
-    assert captured["system"] == "sys"
-    assert captured["max_tokens"] == 10
-    assert captured["temperature"] == 0.2
-    assert captured["messages"] == [{"role": "user", "content": "user"}]
+    assert captured["path"].endswith("/v1/messages")
+    body = captured["body"]
+    assert body["model"] == "m"
+    assert body["system"] == "sys"
+    assert body["max_tokens"] == 10
+    assert body["messages"] == [{"role": "user", "content": "user"}]
+    assert "temperature" not in body
+
+
+def test_llm_client_with_temperature_works_on_the_installed_sdk(caplog):
+    # The regression this guards: anthropic>=1.0 has no ``temperature``
+    # argument, and passing it raised TypeError on every report.
+    captured = {}
+    client = sdk_client(captured)
+    with caplog.at_level(logging.WARNING, logger="core.generator"):
+        out = client.complete("sys", "user", max_tokens=10, temperature=0.2)
+
+    assert out == "hello"
+    if client.supports_temperature():
+        assert captured["body"]["temperature"] == 0.2
+    else:
+        assert "temperature" not in captured["body"]
+        assert "no longer accepts it" in caplog.text
+
+
+def test_llm_client_sends_temperature_only_when_the_sdk_takes_it():
+    reply = SimpleNamespace(
+        content=[SimpleNamespace(type="text", text="ok")], stop_reason="end_turn"
+    )
+    seen = {}
+
+    def create_without(*, model, max_tokens, system, messages):
+        seen["without"] = True
+        return reply
+
+    def create_with(*, model, max_tokens, system, messages, temperature=None):
+        seen["with"] = temperature
+        return reply
+
+    client = LLMClient(model="m", api_key="test-key")
+
+    client.client.messages.create = create_without
+    assert client.supports_temperature() is False
+    assert client.complete("s", "u", max_tokens=5, temperature=0.4) == "ok"
+    assert seen["without"] is True
+
+    client.client.messages.create = create_with
+    assert client.supports_temperature() is True
+    client.complete("s", "u", max_tokens=5, temperature=0.4)
+    assert seen["with"] == 0.4
+
+
+def test_llm_client_logs_truncated_and_empty_completions(caplog):
+    with caplog.at_level(logging.WARNING, logger="core.generator"):
+        out = sdk_client({}, stop_reason="max_tokens").complete("s", "u", max_tokens=7)
+    assert out == "hello"
+    assert "truncated" in caplog.text
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="core.generator"):
+        out = sdk_client({}, text="", stop_reason="refusal").complete("s", "u", 7)
+    assert out == ""
+    assert "no text" in caplog.text
+
+
+def test_temperature_is_unset_unless_configured(monkeypatch, findings):
+    monkeypatch.delenv("TEMPERATURE", raising=False)
+    client = fake_client()
+    gen = ReportGenerator(model="fake", client=client)
+    assert gen.temperature is None
+    gen.generate_section("S", findings, PatientContext(), [], "{evidence}")
+    assert client.complete.call_args.kwargs["temperature"] is None
+
+    monkeypatch.setenv("TEMPERATURE", "0.3")
+    assert ReportGenerator(model="fake", client=fake_client()).temperature == 0.3
+    monkeypatch.setenv("TEMPERATURE", "  ")
+    assert ReportGenerator(model="fake", client=fake_client()).temperature is None
+    assert ReportGenerator(model="fake", client=fake_client(), temperature=0.0).temperature == 0.0
+
+
+def test_metadata_records_the_temperature_that_was_applied(findings):
+    context = ReportContext(
+        patient=PatientContext(), findings=findings, report_sections=["S"]
+    )
+
+    class NoTemperatureClient:
+        def supports_temperature(self):
+            return False
+
+        def complete(self, system, user, max_tokens, temperature=None):
+            return "Body."
+
+    dropped = ReportGenerator(model="fake", client=NoTemperatureClient(), temperature=0.3)
+    assert dropped.generate_report(context, {}, {}).generation_metadata["temperature"] is None
+
+    kept = ReportGenerator(model="fake", client=fake_client(), temperature=0.3)
+    assert kept.generate_report(context, {}, {}).generation_metadata["temperature"] == 0.3
 
 
 def test_format_findings_writes_the_label_in_place_of_the_status():
