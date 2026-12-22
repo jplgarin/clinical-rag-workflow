@@ -33,8 +33,10 @@ GENERATOR_MODEL=claude-sonnet-4-6        # Claude model id
 ## Run the service
 
 ```bash
-uvicorn api.main:app --reload
+uvicorn api.main:app --reload --env-file .env
 ```
+
+`--env-file .env` is what loads the file. Nothing else reads it.
 
 - Web UI: <http://localhost:8000/app>
 - OpenAPI docs: <http://localhost:8000/docs>
@@ -83,7 +85,7 @@ API key or network access is required to run the suite.
 from core.generator import ReportGenerator
 from core.pipeline import ClinicalReportPipeline
 from core.retriever import Retriever, VectorStore
-from core.verifier import ReportVerifier
+from core.verifier import ReportVerifier, embedder_from_model
 from examples.adhd_neuraxis.adapter import NeuraxisAdapter
 
 adapter = NeuraxisAdapter()
@@ -93,8 +95,10 @@ store.embed_documents()
 
 pipeline = ClinicalReportPipeline(
     retriever=Retriever([store]),
-    generator=ReportGenerator(),     # reads model + endpoint from env
-    verifier=ReportVerifier(),
+    generator=ReportGenerator(),     # reads the model and API key from env
+    # Reuse the store's model so claims are compared by meaning. Without an
+    # embedder the verifier falls back to word overlap.
+    verifier=ReportVerifier(embedder=embedder_from_model(store.model)),
     adapter=adapter,
 )
 
@@ -103,4 +107,17 @@ report = pipeline.run(
     {"age": 12, "sex": "M"},
 )
 print(report.sections[0].content)
+print(report.warnings)
 ```
+
+## Protect the endpoint
+
+`POST /api/generate` is open by default, which is fine on your own machine.
+Before anyone else can reach the service, set an API key:
+
+```bash
+CLINICAL_RAG_API_KEY=a-long-random-value
+```
+
+Clients then send it in the `X-API-Key` header, and the web UI asks for it.
+See the README for the other settings.

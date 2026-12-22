@@ -30,9 +30,13 @@ lives.
 Most report generation projects hardwire one domain into the prompt and call it
 a day. That does not survive contact with a second domain. Here the contract is
 explicit (`BaseAdapter`), generation is grounded in retrieved passages, and a
-verification pass flags any sentence the evidence does not support, so a
-confident-sounding hallucination shows up as a warning instead of slipping into
-the report.
+verification pass flags sentences, numbers and citations that nothing the
+generator was given supports, so they show up as warnings instead of slipping
+into the report unmarked.
+
+The verification pass is a first filter, not proof. It compares wording and
+numbers. It cannot tell a sentence that agrees with a source from one that
+contradicts it in similar words; that takes an entailment model on top.
 
 ## Architecture
 
@@ -64,13 +68,16 @@ the full walk-through.
   nothing else.
 - **Local retrieval.** sentence-transformers embeddings (downloaded once on first
   run, then fully local) and brute-force cosine search. No vector database, no
-  per-request embedding API.
+  per-request embedding API. Each section is retrieved by its title and by the
+  findings of the case, so the evidence follows the patient.
 - **Claude-backed generation.** Uses the official Anthropic SDK to talk to
   Claude directly; the model is configurable via one env var.
-- **Hallucination guard.** Claims are checked against the retrieved evidence;
-  unsupported ones become report warnings and pull down confidence.
+- **Hallucination guard.** Claims are checked against the retrieved evidence
+  and the report's own inputs. Unsupported sentences, numbers found nowhere in
+  what the generator was given, and citations of passages that do not exist
+  become report warnings and pull down confidence.
 - **HTTP API + web UI.** FastAPI service with a dependency-free dark-mode
-  frontend.
+  frontend, an optional API key, and request limits.
 - **Worked example.** A full ADHD/EEG adapter (`examples/adhd_neuraxis`) with a
   real knowledge base.
 
@@ -81,8 +88,10 @@ git clone https://github.com/jplgarin/clinical-rag-workflow.git
 cd clinical-rag-workflow
 pip install -r requirements.txt && pip install -e ".[dev]"
 cp .env.example .env            # then set ANTHROPIC_API_KEY
-uvicorn api.main:app --reload   # UI at http://localhost:8000/app
+uvicorn api.main:app --reload --env-file .env   # UI at http://localhost:8000/app
 ```
+
+`--env-file` is what loads `.env`. Without it, export the variables yourself.
 
 Run the tests (no API key or network needed, everything external is mocked):
 
@@ -146,6 +155,43 @@ three endpoints:
 | GET    | `/api/health`    | Status, loaded domains, version          |
 | GET    | `/api/domains`   | Registered adapters and their sections   |
 | POST   | `/api/generate`  | Generate a verified report for a domain  |
+
+`POST /api/generate` answers 404 for an unknown domain, 422 for a payload the
+adapter or the schema rejects, 502 when the model request fails, 503 when too
+many reports are in generation, and 401 when an API key is required and missing.
+
+## Configuration
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `ANTHROPIC_API_KEY` | none | Key for the Anthropic API. Required to generate. |
+| `GENERATOR_MODEL` | `claude-sonnet-4-6` | Claude model id. |
+| `MAX_TOKENS` | `2000` | Upper bound per section. |
+| `TEMPERATURE` | unset | Sampling temperature. Ignored where the SDK or the model does not take one. |
+| `EMBEDDING_MODEL` | `all-MiniLM-L6-v2` | sentence-transformers model for retrieval. |
+| `CLINICAL_RAG_API_KEY` | unset | When set, `POST /api/generate` requires it in the `X-API-Key` header. |
+| `CORS_ORIGINS` | none | Other origins allowed to call the API from a browser, comma separated. |
+| `MAX_REQUEST_BYTES` | `262144` | Largest request body accepted. |
+| `MAX_CONCURRENT_GENERATIONS` | `4` | Reports generated at once. |
+| `LOG_LEVEL` | `INFO` | Logging level. |
+
+## Running it where others can reach it
+
+Out of the box the service is meant for your own machine. Every call to
+`POST /api/generate` is billed to your Anthropic key, so before it is reachable
+by anyone else:
+
+- set `CLINICAL_RAG_API_KEY`, and serve it over HTTPS so the key is not sent in
+  the clear;
+- leave `CORS_ORIGINS` empty unless a specific site needs to call the API from a
+  browser, and never set it to `*`;
+- put a rate limit in front of it. The service caps body size and concurrent
+  generations, not requests per client.
+
+Findings and the patient's age and sex are sent to the Anthropic API to write
+the report. Free-text fields that go into the prompt are limited to one line
+and fenced as data, which makes prompt injection through a payload harder. It
+does not make it impossible, so treat the report text as model output.
 
 ## Project layout
 

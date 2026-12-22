@@ -84,3 +84,39 @@ def test_each_section_has_supporting_chunks(pipeline):
     raw = json.loads(SAMPLE.read_text())
     report = pipeline.run(raw, {"age": 12, "sex": "M"})
     assert any(s.supporting_chunks for s in report.sections)
+
+
+def test_shap_features_are_drivers_not_graded_findings():
+    raw = json.loads(SAMPLE.read_text())
+    findings = NeuraxisAdapter().format_findings(raw)
+    drivers = [f for f in findings.findings if f.metadata.get("kind") == "shap_feature"]
+
+    assert len(drivers) == len(raw["top_shap_features"])
+    # A negative attribution (Cz_beta_rel pushes away from ADHD) used to be
+    # written into the prompt as "borderline", a large one as "abnormal".
+    assert {f.status for f in drivers} == {"ungraded"}
+    assert {f.label for f in drivers} == {"model driver"}
+    assert all(f not in findings.abnormal for f in drivers)
+
+
+def test_retrieval_differs_between_cases(pipeline):
+    theta = pipeline.run(
+        {"top_shap_features": [{"name": "Fz_theta_beta_ratio", "value": 3.2, "shap_value": 0.2}]},
+        {"age": 9},
+    )
+    shap = pipeline.run(
+        {"top_shap_features": [{"name": "SHAP_classifier_probability", "value": 0.9, "shap_value": 0.2}]},
+        {"age": 9},
+    )
+
+    def ids(report):
+        return [[c.chunk_id for c in s.supporting_chunks] for s in report.sections]
+
+    assert ids(theta) != ids(shap)
+
+
+def test_returned_chunks_do_not_carry_server_paths(pipeline):
+    raw = json.loads(SAMPLE.read_text())
+    report = pipeline.run(raw, {"age": 12, "sex": "M"})
+    root = str(NeuraxisAdapter().get_knowledge_base_path().resolve().parent)
+    assert root not in report.model_dump_json()

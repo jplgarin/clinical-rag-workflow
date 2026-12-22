@@ -20,6 +20,8 @@ Every adapter subclasses `BaseAdapter` and implements six methods:
 
 There is also an optional `extract_patient_context(raw)` you can override when
 demographics are nested somewhere unusual; the default reads flat `age`/`sex`.
+And `get_retrieval_queries(section, findings)`, covered in step 2, decides what
+each section is retrieved with.
 
 ## Step 1: translate the input
 
@@ -57,18 +59,40 @@ class LabPanelAdapter(BaseAdapter):
         )
 ```
 
-`status` is a closed enum: it accepts only `normal`, `borderline`, `abnormal`, or
-`critical`. Any other value (for example a domain's raw `"high"` or `"low"`) fails
-validation, so your adapter must map its domain's raw status strings onto these
-four values rather than passing them through unchanged. Anything you want to keep
-but the schema does not model goes in a finding's `metadata` dict.
+`status` is a closed enum: it accepts only `normal`, `borderline`, `abnormal`,
+`critical`, or `ungraded`. Any other value (for example a domain's raw `"high"`
+or `"low"`) fails validation, so your adapter must map its domain's raw status
+strings onto these values rather than passing them through unchanged. Use
+`ungraded` for a measurement that has a position but no verdict, and put the
+position in `label` (for example `"ABOVE 2 SD"`): the label is what the
+generator is shown in place of the status. Anything you want to keep but the
+schema does not model goes in a finding's `metadata` dict.
+
+`name`, `unit`, `reference_range` and `label` are written into the prompt. Each
+must be a single line (no line breaks or control characters), at most 200
+characters for `name` and 120 for the others. A payload that breaks this is
+rejected, so text from outside cannot smuggle its own instructions in.
 
 ## Step 2: name the sections and write prompts
 
-Section titles double as retrieval queries, so make them descriptive. Each
-template may use four placeholders, filled in by the generator:
+Section titles are one of the retrieval queries, so make them descriptive.
+Each template may use four placeholders, filled in by the generator:
 `{section}`, `{findings}`, `{patient}`, and `{evidence}`. Unknown placeholders
-are left alone, so a stray brace will not crash generation.
+are left alone, so a stray brace will not crash generation. The last three are
+filled in wrapped in a tag of the same name (`<findings>...</findings>`), which
+tells the model that what is inside is data.
+
+By default a section is retrieved with two queries, its title and the names of
+the case's findings, and gets passages from both. Override
+`get_retrieval_queries` when your domain knows better:
+
+```python
+    def get_retrieval_queries(self, section, findings):
+        if section == "Recommendations":
+            return [section]                      # guidelines, whatever the case
+        abnormal = ", ".join(f.name for f in findings.abnormal)
+        return [section, abnormal] if abnormal else [section]
+```
 
 ```python
     def get_report_sections(self) -> list[str]:
@@ -155,5 +179,8 @@ the real Neuraxis adapter with a mocked embedder and LLM.
   the adapter should be declarative.
 - If two domains share knowledge, give each its own `VectorStore` and let the
   `Retriever` fan out across both; it deduplicates and re-ranks for you.
+- A statistic that says how much a feature moved a score (a SHAP value) is not
+  a grade. Mark such findings `ungraded`, as the Neuraxis example does, or the
+  generator will describe them as abnormal.
 - Resist putting domain logic in `core/`. If you feel the urge, it is a sign the
   adapter interface needs another method, not that the core needs a special case.

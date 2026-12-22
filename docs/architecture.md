@@ -45,15 +45,21 @@ Concretely, `ClinicalReportPipeline.run` does this:
 
 1. **Format.** The adapter turns the raw vendor payload into `ClinicalFindings`.
    This is the only step that understands the input shape.
-2. **Retrieve.** Each report section title is used as a query against the
-   domain's vector stores. Results are deduplicated by chunk id and ranked.
+2. **Retrieve.** Each section is retrieved with two queries against the
+   domain's vector stores: its title, and the names of the case's findings.
+   The retriever takes hits from both in turn, so every section gets passages
+   about the section and passages about this patient. An adapter can supply
+   its own queries through `get_retrieval_queries`.
 3. **Generate.** For every section, the generator builds a prompt from the
    findings, patient context, and retrieved evidence, then asks the LLM for a
    body with inline `[n]` citations.
-4. **Verify.** Each section is split into sentence-level claims. A claim is
-   "supported" when it overlaps a retrieved chunk lexically (with an optional
-   embedding fallback). Unsupported claims become report warnings and lower the
-   section and overall confidence.
+4. **Verify.** Each section is split into sentence-level claims, and each
+   claim is checked against what the generator was given: the retrieved
+   chunks, and the findings and patient context. A claim is flagged when it is
+   unrelated to all of it (by embedding similarity, or word overlap when no
+   embedder is supplied), when it states a number found nowhere in the inputs,
+   or when it cites a passage that does not exist. Flagged claims become
+   report warnings and lower the section and overall confidence.
 
 ## Design decisions
 
@@ -71,11 +77,26 @@ an OpenAI-compatible shim. Auth and model come from `ANTHROPIC_API_KEY` and
 `GENERATOR_MODEL`. The `LLMClient` is injectable so tests pass a fake and never
 hit the network.
 
-**Verification is intentionally simple.** Lexical overlap with an optional
-semantic fallback will not catch every subtle misstatement, but it reliably
-flags claims with no grounding at all, which is the failure mode that matters
-most for a clinical report. It is explainable and cheap, and it degrades to
-pure-lexical when no embedder is supplied.
+**Verification is intentionally simple.** Similarity, numbers and citations
+will not catch every misstatement. In particular a claim that contradicts a
+passage in similar words looks grounded to it, and a number is matched against
+everything the generator was given, not against the one finding it belongs to.
+What it does reliably is flag claims with no grounding at all, figures that
+came from nowhere, and citations of nothing. It is explainable and cheap, and
+it degrades to word overlap when no embedder is supplied. Where a report
+matters, run an entailment check on top of it.
+
+**Confidence is a rough proxy.** A section's score is the mean retrieval
+similarity of its passages averaged with the share of its claims that passed
+verification. The similarity is mapped from cosine [-1, 1] to [0, 1], so a
+passage with nothing in common with the query still scores 0.5. Read the
+number as a relative signal between sections, not as a probability that the
+section is right.
+
+**Saved indices are data, not code.** `save_index` writes one `.npz` archive
+with the embedding matrix and a JSON description of the chunks, and
+`load_index` reads it with pickle disabled. A file from an untrusted source
+cannot run anything when it is loaded.
 
 **The schema is the contract.** Every layer depends on `core/schema.py` and
 nothing reaches around it. That is what lets the API wrap the models for the
@@ -83,9 +104,12 @@ wire without the core knowing the API exists, and what keeps adapters honest.
 
 ## Failure behavior
 
-- An unknown domain at the API returns `404`; an adapter or generator error
-  returns `422` with the message, rather than a `500`.
+- An unknown domain at the API returns `404`. A payload the adapter or the
+  schema rejects returns `422` with the reason. A failed model request returns
+  `502` and any other failure `500`, both with a fixed message: the detail goes
+  to the log, with a reference the `500` response repeats.
 - A missing knowledge path is logged and the domain still registers (it just
   retrieves nothing), so one misconfigured domain does not take down the service.
+- A service with no domain loaded reports `degraded` on `/api/health`.
 - A section with no matching prompt template falls back to a generic template
   instead of raising.
