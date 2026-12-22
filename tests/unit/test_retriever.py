@@ -1,3 +1,4 @@
+import json
 import pickle
 from pathlib import Path
 
@@ -109,6 +110,33 @@ def test_load_index_refuses_files_it_did_not_write(tmp_path):
         np.savez(fh, embeddings=np.zeros((1, 2), dtype=np.float32))
     with pytest.raises(ValueError, match="not a clinical-rag index"):
         VectorStore().load_index(foreign)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"version": 99},
+        {"name": 5},
+        {"documents": [{"chunk_id": 1, "content": "c", "source": "s"}]},
+        {"documents": [{"chunk_id": "a", "content": "c", "source": "s", "metadata": []}]},
+        {"documents": [{"content": "c"}]},
+    ],
+)
+def test_load_index_refuses_a_malformed_description(tmp_path, change):
+    meta = {
+        "format": "clinical-rag-index",
+        "version": 1,
+        "name": "kb",
+        "model_name": "m",
+        "documents": [],
+    }
+    meta.update(change)
+    path = tmp_path / "idx.npz"
+    encoded = np.frombuffer(json.dumps(meta).encode("utf-8"), dtype=np.uint8)
+    with path.open("wb") as fh:
+        np.savez(fh, embeddings=np.zeros((1, 2), dtype=np.float32), meta=encoded)
+    with pytest.raises(ValueError, match="not a clinical-rag index"):
+        VectorStore().load_index(path)
 
 
 def test_load_index_refuses_mismatched_embeddings(tmp_path):

@@ -296,7 +296,9 @@ def _documents_from_meta(meta: Any) -> list[_Document]:
     documents: list[_Document] = []
     for entry in meta["documents"]:
         chunk_id, content, source = entry["chunk_id"], entry["content"], entry["source"]
-        metadata = entry.get("metadata") or {}
+        metadata = entry.get("metadata")
+        if metadata is None:
+            metadata = {}
         if not all(isinstance(v, str) for v in (chunk_id, content, source)):
             raise ValueError("chunk id, content and source must be strings")
         if not isinstance(metadata, dict):
