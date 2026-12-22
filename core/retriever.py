@@ -13,11 +13,11 @@ import logging
 import re
 import zipfile
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
 
-from core.schema import RetrievedChunk
+from core.schema import ClinicalFindings, FindingStatus, RetrievedChunk
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +27,10 @@ _SUPPORTED_SUFFIXES = {".txt", ".md"}
 # Roughly a paragraph. Tuned by eye on the bundled corpora, not sacred.
 _CHUNK_TARGET_CHARS = 800
 _SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?])\s+")
+
+# How many findings the case query names. Past this the query stops being
+# about anything in particular.
+MAX_QUERY_FINDINGS = 8
 
 # Marker and layout version written into every saved index.
 _INDEX_FORMAT = "clinical-rag-index"
@@ -301,6 +305,37 @@ def _documents_from_meta(meta: Any) -> list[_Document]:
     return documents
 
 
+def case_query(findings: ClinicalFindings) -> str:
+    """Describe a case by the names of its findings, for use as a query.
+
+    Findings with a status other than ``normal`` come first, in the order the
+    adapter gave them. Names are made readable for the embedding model
+    (``Fz_theta_beta_ratio`` becomes ``Fz theta beta ratio``).
+
+    Returns:
+        The query text, or an empty string when there are no findings.
+    """
+    flagged = [f for f in findings.findings if f.status != FindingStatus.NORMAL.value]
+    normal = [f for f in findings.findings if f.status == FindingStatus.NORMAL.value]
+    names: list[str] = []
+    for finding in flagged + normal:
+        name = " ".join(finding.name.replace("_", " ").split())
+        if name and name not in names:
+            names.append(name)
+    return ", ".join(names[:MAX_QUERY_FINDINGS])
+
+
+def default_queries(section: str, findings: ClinicalFindings) -> list[str]:
+    """The queries used to retrieve evidence for one section of one report.
+
+    Two views of what the section needs: its title, and the case it is being
+    written about. Retrieving by title alone returns the same passages for
+    every patient, whatever was found.
+    """
+    case = case_query(findings)
+    return [section, case] if case else [section]
+
+
 class Retriever:
     """Fan-out retrieval across one or more :class:`VectorStore` instances."""
 
@@ -325,13 +360,50 @@ class Retriever:
         ranked = sorted(best.values(), key=lambda c: c.relevance_score, reverse=True)
         return ranked[:top_k]
 
+    def retrieve_multi(self, queries: Sequence[str], top_k: int = 5) -> list[RetrievedChunk]:
+        """Retrieve for several queries and interleave their results.
+
+        Each query is ranked on its own, then the lists are read in turn
+        (first hit of each query, then second, and so on) until ``top_k``
+        distinct chunks are collected. Scores from different queries are not
+        comparable, so sorting the union by score would let one query crowd
+        out the others; taking turns keeps every view represented. A chunk
+        found by more than one query keeps its best score.
+        """
+        ranked_lists = [self.retrieve(query, top_k) for query in queries if query]
+        merged: dict[str, RetrievedChunk] = {}
+        for rank in range(top_k):
+            for ranked in ranked_lists:
+                if rank >= len(ranked):
+                    continue
+                chunk = ranked[rank]
+                kept = merged.get(chunk.chunk_id)
+                if kept is None:
+                    if len(merged) < top_k:
+                        merged[chunk.chunk_id] = chunk
+                elif chunk.relevance_score > kept.relevance_score:
+                    merged[chunk.chunk_id] = chunk
+        return list(merged.values())
+
     def retrieve_for_sections(
-        self, sections: list[str], top_k: int = 5
+        self,
+        sections: list[str],
+        top_k: int = 5,
+        queries: Optional[Mapping[str, Sequence[str]]] = None,
     ) -> dict[str, list[RetrievedChunk]]:
         """Retrieve chunks keyed by report section.
 
-        Each section title doubles as the query. That is deliberately simple;
-        an adapter that wants richer per-section queries can compose them
-        before calling in.
+        Args:
+            sections: The section titles to retrieve for.
+            top_k: How many chunks each section gets.
+            queries: The queries for each section, by title. A section with
+                no entry is retrieved by its title alone.
+
+        Returns:
+            The retrieved chunks for each section title.
         """
-        return {section: self.retrieve(section, top_k) for section in sections}
+        queries = queries or {}
+        return {
+            section: self.retrieve_multi(queries.get(section) or [section], top_k)
+            for section in sections
+        }

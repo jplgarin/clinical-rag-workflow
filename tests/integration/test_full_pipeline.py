@@ -6,6 +6,7 @@ embedding model and the LLM call. Everything else is the production code path.
 """
 
 import json
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -21,7 +22,11 @@ SAMPLE = Path("examples/adhd_neuraxis/sample_findings.json")
 
 
 class HashingModel:
-    """Cheap deterministic embedder so we avoid downloading a real model."""
+    """Cheap deterministic embedder so we avoid downloading a real model.
+
+    crc32 and not the built-in ``hash``, which is salted per process and
+    would give different embeddings on every run.
+    """
 
     DIM = 32
 
@@ -30,7 +35,7 @@ class HashingModel:
         for t in texts:
             v = np.zeros(self.DIM, dtype=np.float32)
             for token in t.lower().split():
-                v[hash(token) % self.DIM] += 1.0
+                v[zlib.crc32(token.encode("utf-8")) % self.DIM] += 1.0
             vectors.append(v)
         return np.asarray(vectors, dtype=np.float32)
 

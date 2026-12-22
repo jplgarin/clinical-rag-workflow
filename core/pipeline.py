@@ -12,7 +12,7 @@ import time
 from typing import TYPE_CHECKING
 
 from core.generator import ReportGenerator
-from core.retriever import Retriever
+from core.retriever import Retriever, default_queries
 from core.schema import (
     ClinicalFindings,
     GeneratedReport,
@@ -97,7 +97,11 @@ class ClinicalReportPipeline:
         domain = self.adapter.get_domain()
 
         sections = self.adapter.get_report_sections()
-        chunks = self.retriever.retrieve_for_sections(sections)
+        # An adapter written before get_retrieval_queries existed, and not
+        # derived from BaseAdapter, still gets the default queries.
+        build_queries = getattr(self.adapter, "get_retrieval_queries", default_queries)
+        queries = {section: build_queries(section, findings) for section in sections}
+        chunks = self.retriever.retrieve_for_sections(sections, queries=queries)
         retrieved_total = sum(len(v) for v in chunks.values())
         logger.info(
             "step 2 retrieve | %d sections, %d chunks", len(sections), retrieved_total

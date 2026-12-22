@@ -4,7 +4,15 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from core.retriever import Retriever, VectorStore, _split_into_chunks
+from core.retriever import (
+    MAX_QUERY_FINDINGS,
+    Retriever,
+    VectorStore,
+    _split_into_chunks,
+    case_query,
+    default_queries,
+)
+from core.schema import ClinicalFinding, ClinicalFindings
 
 
 class FakeModel:
@@ -176,3 +184,77 @@ def test_retrieve_for_sections_keys():
     out = retriever.retrieve_for_sections(["A", "B"], top_k=1)
     assert set(out) == {"A", "B"}
     assert all(len(v) <= 1 for v in out.values())
+
+
+def bundle(*findings):
+    return ClinicalFindings(domain="d", findings=list(findings))
+
+
+def test_case_query_names_flagged_findings_first_in_readable_form():
+    findings = bundle(
+        ClinicalFinding(name="LDL_cholesterol", value=98, status="normal"),
+        ClinicalFinding(name="Fz_theta_beta_ratio", value=3.2, status="abnormal"),
+        ClinicalFinding(name="C3_alpha_rel", value=0.2, status="ungraded"),
+        ClinicalFinding(name="Fz_theta_beta_ratio", value=3.2, status="borderline"),
+    )
+    assert case_query(findings) == "Fz theta beta ratio, C3 alpha rel, LDL cholesterol"
+
+
+def test_case_query_is_bounded_and_empty_without_findings():
+    many = bundle(*[ClinicalFinding(name=f"feature_{i}", value=i) for i in range(30)])
+    assert len(case_query(many).split(", ")) == MAX_QUERY_FINDINGS
+    assert case_query(bundle()) == ""
+
+
+def test_default_queries_are_the_title_and_the_case():
+    findings = bundle(ClinicalFinding(name="TBR_Fz", value=3.2, status="abnormal"))
+    assert default_queries("Summary", findings) == ["Summary", "TBR Fz"]
+    assert default_queries("Summary", bundle()) == ["Summary"]
+
+
+def test_retrieve_multi_takes_hits_from_each_query_in_turn():
+    store = make_store(
+        [
+            "theta theta theta",
+            "theta beta",
+            "glucose glucose glucose",
+            "glucose insulin",
+            "frontal",
+        ]
+    )
+    retriever = Retriever([store])
+    hits = retriever.retrieve_multi(["theta", "glucose"], top_k=4)
+    assert [h.content for h in hits] == [
+        "theta theta theta",
+        "glucose glucose glucose",
+        "theta beta",
+        "glucose insulin",
+    ]
+
+
+def test_retrieve_multi_keeps_one_copy_with_the_best_score():
+    store = make_store(["theta beta ratio", "glucose insulin"])
+    retriever = Retriever([store])
+    hits = retriever.retrieve_multi(["theta", "theta beta ratio"], top_k=2)
+    assert [h.chunk_id for h in hits] == ["doc::0", "doc::1"]
+    assert hits[0].relevance_score == max(
+        retriever.retrieve("theta", 1)[0].relevance_score,
+        retriever.retrieve("theta beta ratio", 1)[0].relevance_score,
+    )
+
+
+def test_retrieve_multi_with_one_query_matches_retrieve():
+    store = make_store(["theta beta ratio frontal", "glucose insulin", "theta theta beta"])
+    retriever = Retriever([store])
+    assert retriever.retrieve_multi(["theta beta"], top_k=2) == retriever.retrieve("theta beta", 2)
+
+
+def test_retrieve_for_sections_uses_the_given_queries():
+    store = make_store(["theta beta", "glucose insulin"])
+    retriever = Retriever([store])
+    out = retriever.retrieve_for_sections(
+        ["A", "B"], top_k=1, queries={"A": ["glucose"], "B": []}
+    )
+    assert out["A"][0].content == "glucose insulin"
+    # No query for B: it falls back to its title.
+    assert out["B"] == retriever.retrieve("B", 1)
