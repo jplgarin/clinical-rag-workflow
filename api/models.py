@@ -12,6 +12,10 @@ from pydantic import BaseModel, Field
 
 from core.schema import GeneratedReport
 
+# A domain is a short machine name. The limit keeps an arbitrary string out of
+# error messages and logs.
+MAX_DOMAIN_CHARS = 100
+
 
 class GenerateRequest(BaseModel):
     """Payload for ``POST /api/generate``."""
@@ -24,7 +28,9 @@ class GenerateRequest(BaseModel):
         description="Anonymous demographic context (age, sex, and so on).",
     )
     domain: str = Field(
-        ..., description="Registered adapter domain to use, e.g. 'adhd_neuraxis'."
+        ...,
+        max_length=MAX_DOMAIN_CHARS,
+        description="Registered adapter domain to use, e.g. 'adhd_neuraxis'.",
     )
 
     model_config = {
@@ -63,6 +69,16 @@ class DomainInfo(BaseModel):
 class HealthResponse(BaseModel):
     """Response for the health endpoints."""
 
-    status: str = Field(..., description="'ok' when the service is ready.")
+    status: str = Field(
+        ...,
+        description=(
+            "'ok' when at least one domain is loaded, 'degraded' when the "
+            "service is up but has no domain to generate reports for."
+        ),
+    )
     loaded_domains: list[str] = Field(default_factory=list)
     version: str
+    auth_required: bool = Field(
+        default=False,
+        description="Whether POST /api/generate needs the X-API-Key header.",
+    )

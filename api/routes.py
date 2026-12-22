@@ -8,15 +8,19 @@ retrieval and generation.
 from __future__ import annotations
 
 import logging
+import os
+import uuid
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException
+import anthropic
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import ValidationError
 
 from adapters.base import BaseAdapter
 from core import __version__
 from core.generator import ReportGenerator
 from core.pipeline import ClinicalReportPipeline
-from core.retriever import Retriever, VectorStore
+from core.retriever import DEFAULT_EMBEDDING_MODEL, Retriever, VectorStore
 from core.verifier import ReportVerifier, embedder_from_model
 from api.models import (
     DomainInfo,
@@ -24,8 +28,27 @@ from api.models import (
     GenerateResponse,
     HealthResponse,
 )
+from api.security import (
+    BUSY_RETRY_AFTER_SECONDS,
+    DEFAULT_MAX_CONCURRENT_GENERATIONS,
+    MAX_CONCURRENT_GENERATIONS_ENV,
+    GenerationSlots,
+    configured_api_key,
+    positive_int_from_env,
+    require_api_key,
+)
 
 logger = logging.getLogger(__name__)
+
+EMBEDDING_MODEL_ENV = "EMBEDDING_MODEL"
+
+# Longest input error message returned to a caller.
+MAX_ERROR_DETAIL_CHARS = 500
+# Hex digits of the reference that ties a 500 response to its log entry.
+ERROR_REFERENCE_CHARS = 8
+
+STATUS_OK = "ok"
+STATUS_DEGRADED = "degraded"
 
 
 class Registry:
@@ -53,7 +76,10 @@ class Registry:
         retriever = Retriever()
         embedder = None
         if embed:
-            store = VectorStore(name=domain)
+            store = VectorStore(
+                name=domain,
+                model_name=os.getenv(EMBEDDING_MODEL_ENV) or DEFAULT_EMBEDDING_MODEL,
+            )
             kb_path = adapter.get_knowledge_base_path()
             if kb_path.exists():
                 store.load_documents(kb_path)
@@ -90,16 +116,30 @@ class Registry:
 # Single process-wide registry, populated by the app lifespan.
 registry = Registry()
 
+# How many reports may be in generation at once, across all domains.
+generation_slots = GenerationSlots(
+    positive_int_from_env(
+        MAX_CONCURRENT_GENERATIONS_ENV, DEFAULT_MAX_CONCURRENT_GENERATIONS
+    )
+)
+
 router = APIRouter(prefix="/api", tags=["reports"])
 
 
 @router.get("/health", response_model=HealthResponse)
 def health() -> HealthResponse:
-    """Liveness and readiness, including which domains are loaded."""
+    """Liveness and readiness, including which domains are loaded.
+
+    A service with no domain cannot generate anything, which happens when
+    adapter registration failed at startup. It reports ``degraded`` so the
+    misconfiguration is visible instead of looking healthy.
+    """
+    domains = registry.domains()
     return HealthResponse(
-        status="ok",
-        loaded_domains=registry.domains(),
+        status=STATUS_OK if domains else STATUS_DEGRADED,
+        loaded_domains=domains,
         version=__version__,
+        auth_required=configured_api_key() is not None,
     )
 
 
@@ -119,9 +159,22 @@ def list_domains() -> list[DomainInfo]:
     return out
 
 
-@router.post("/generate", response_model=GenerateResponse)
+@router.post(
+    "/generate",
+    response_model=GenerateResponse,
+    dependencies=[Depends(require_api_key)],
+)
 def generate(request: GenerateRequest) -> GenerateResponse:
-    """Generate a verified report for the requested domain."""
+    """Generate a verified report for the requested domain.
+
+    Errors are reported by where they come from: 404 for an unknown domain,
+    422 for a payload the adapter or the schema rejects, 502 when the call to
+    the language model fails, 503 when too many reports are in generation,
+    and 500 for anything else. Only the 422 carries the underlying message,
+    because it is about the caller's own input. The others are logged in
+    full and answered with a fixed text, so nothing internal (paths,
+    upstream error bodies) reaches the client.
+    """
     try:
         pipeline = registry.get(request.domain)
     except KeyError:
@@ -130,9 +183,55 @@ def generate(request: GenerateRequest) -> GenerateResponse:
             detail=f"unknown domain '{request.domain}'. "
             f"Available: {registry.domains()}",
         )
+
+    if not generation_slots.try_acquire():
+        raise HTTPException(
+            status_code=503,
+            detail="too many reports are being generated; try again shortly",
+            headers={"Retry-After": str(BUSY_RETRY_AFTER_SECONDS)},
+        )
     try:
-        report = pipeline.run(request.findings, request.patient)
-    except Exception as exc:  # surface adapter/generator errors as 422
-        logger.exception("generation failed for domain %s", request.domain)
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        try:
+            findings, patient = pipeline.prepare(request.findings, request.patient)
+        except Exception as exc:  # whatever is raised here is about the input
+            logger.info(
+                "payload rejected for domain %r: %s", request.domain, type(exc).__name__
+            )
+            raise HTTPException(status_code=422, detail=_input_error(exc)) from exc
+
+        try:
+            report = pipeline.run_prepared(findings, patient)
+        except anthropic.APIError as exc:
+            logger.exception("model request failed for domain %r", request.domain)
+            raise HTTPException(
+                status_code=502,
+                detail="the language model request failed; see the server log",
+            ) from exc
+        except Exception as exc:
+            reference = uuid.uuid4().hex[:ERROR_REFERENCE_CHARS]
+            logger.exception(
+                "generation failed for domain %r (reference %s)",
+                request.domain,
+                reference,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail=f"report generation failed (reference {reference})",
+            ) from exc
+    finally:
+        generation_slots.release()
     return GenerateResponse(domain=request.domain, report=report)
+
+
+def _input_error(exc: Exception) -> str:
+    """Describe a rejected payload to the caller who sent it."""
+    if isinstance(exc, ValidationError):
+        text = "; ".join(
+            f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
+            for error in exc.errors(include_url=False)
+        )
+    else:
+        text = str(exc) or type(exc).__name__
+        if isinstance(exc, KeyError):
+            text = f"missing field {text}"
+    return text[:MAX_ERROR_DETAIL_CHARS]

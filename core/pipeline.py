@@ -13,7 +13,12 @@ from typing import TYPE_CHECKING
 
 from core.generator import ReportGenerator
 from core.retriever import Retriever
-from core.schema import GeneratedReport, PatientContext, ReportContext
+from core.schema import (
+    ClinicalFindings,
+    GeneratedReport,
+    PatientContext,
+    ReportContext,
+)
 from core.verifier import ReportVerifier
 
 if TYPE_CHECKING:
@@ -49,14 +54,48 @@ class ClinicalReportPipeline:
         Returns:
             A verified :class:`~core.schema.GeneratedReport`.
         """
-        started = time.perf_counter()
+        findings, patient = self.prepare(raw_findings, patient_context)
+        return self.run_prepared(findings, patient)
+
+    def prepare(
+        self, raw_findings: dict, patient_context: dict
+    ) -> tuple[ClinicalFindings, PatientContext]:
+        """Validate the caller's input and map it onto the generic schema.
+
+        This is the only step that reads the raw payload, so whatever it
+        raises is about the input. A caller that needs to tell a bad payload
+        from a failure further down (the HTTP API does) calls this and
+        :meth:`run_prepared` separately.
+
+        Args:
+            raw_findings: The domain-specific payload, as the adapter expects.
+            patient_context: Demographic context, as for :meth:`run`.
+
+        Returns:
+            The findings and the patient context the report is written from.
+        """
         domain = self.adapter.get_domain()
         logger.info("pipeline start | domain=%s", domain)
 
         findings = self.adapter.format_findings(raw_findings)
         logger.info("step 1 format_findings | %d findings", len(findings.findings))
+        return findings, _build_patient_context(patient_context)
 
-        patient = _build_patient_context(patient_context)
+    def run_prepared(
+        self, findings: ClinicalFindings, patient: PatientContext
+    ) -> GeneratedReport:
+        """Retrieve, generate and verify a report for already prepared input.
+
+        Args:
+            findings: The findings returned by :meth:`prepare`.
+            patient: The patient context returned by :meth:`prepare`.
+
+        Returns:
+            A verified :class:`~core.schema.GeneratedReport`.
+        """
+        started = time.perf_counter()
+        domain = self.adapter.get_domain()
+
         sections = self.adapter.get_report_sections()
         chunks = self.retriever.retrieve_for_sections(sections)
         retrieved_total = sum(len(v) for v in chunks.values())

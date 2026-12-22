@@ -21,6 +21,8 @@ from core.schema import RetrievedChunk
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
+
 _SUPPORTED_SUFFIXES = {".txt", ".md"}
 # Roughly a paragraph. Tuned by eye on the bundled corpora, not sacred.
 _CHUNK_TARGET_CHARS = 800
@@ -98,7 +100,7 @@ class VectorStore:
     into memory unless we actually need to embed.
     """
 
-    def __init__(self, name: str = "default", model_name: str = "all-MiniLM-L6-v2"):
+    def __init__(self, name: str = "default", model_name: str = DEFAULT_EMBEDDING_MODEL):
         self.name = name
         self.model_name = model_name
         self._documents: list[_Document] = []
