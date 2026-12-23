@@ -25,6 +25,10 @@ _Z_BORDERLINE = 1.5
 # driver is ungraded and carries this neutral label instead of a status.
 MODEL_DRIVER_LABEL = "model driver"
 
+# The probability is the model's output, not a measurement of the patient, so
+# it is not graded normal or abnormal.
+MODEL_ESTIMATE_LABEL = "model estimate, not a graded measurement"
+
 # Multiplier from |SHAP| to the finding's confidence, capped at 1.0.
 _SHAP_CONFIDENCE_SCALE = 4.0
 
@@ -53,7 +57,8 @@ class NeuraxisAdapter(BaseAdapter):
                     value=float(prob),
                     unit=None,
                     reference_range="0.0 - 1.0",
-                    status=_probability_status(float(prob)),
+                    status=FindingStatus.UNGRADED,
+                    label=MODEL_ESTIMATE_LABEL,
                     confidence=float(prob) if prob >= 0.5 else 1.0 - float(prob),
                     metadata={"kind": "classifier_output"},
                 )
@@ -66,7 +71,7 @@ class NeuraxisAdapter(BaseAdapter):
                     name=feature["name"],
                     value=float(feature.get("value", 0.0)),
                     status=FindingStatus.UNGRADED,
-                    label=MODEL_DRIVER_LABEL,
+                    label=_driver_label(shap),
                     confidence=min(1.0, abs(shap) * _SHAP_CONFIDENCE_SCALE),
                     metadata={"shap_value": shap, "kind": "shap_feature"},
                 )
@@ -80,6 +85,7 @@ class NeuraxisAdapter(BaseAdapter):
                     value=float(norm.get("patient_value", 0.0)),
                     reference_range=_norm_range(norm),
                     status=_zscore_status(z),
+                    label=_zscore_label(z),
                     confidence=1.0,
                     metadata={
                         "z_score": z,
@@ -168,14 +174,19 @@ class NeuraxisAdapter(BaseAdapter):
         }
 
 
-def _probability_status(p: float) -> FindingStatus:
-    if p >= 0.85:
-        return FindingStatus.CRITICAL
-    if p >= 0.6:
-        return FindingStatus.ABNORMAL
-    if p >= 0.4:
-        return FindingStatus.BORDERLINE
-    return FindingStatus.NORMAL
+def _driver_label(shap: float) -> str:
+    """Say which way a feature moved the score, and that it has no reference."""
+    if shap > 0:
+        effect = "raised the score"
+    elif shap < 0:
+        effect = "lowered the score"
+    else:
+        effect = "direction not given"
+    return f"{MODEL_DRIVER_LABEL}, {effect}; no reference range"
+
+
+def _zscore_label(z: float) -> str:
+    return f"{_zscore_status(z).value}, z-score {z:.2f}"
 
 
 def _zscore_status(z: float) -> FindingStatus:
