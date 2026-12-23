@@ -18,6 +18,7 @@ env/
 # Vector indices and other build artifacts dropped into knowledge/
 knowledge/*.json
 knowledge/*.pkl
+knowledge/*.npz
 
 # Test / tooling
 .pytest_cache/

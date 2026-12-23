@@ -14,6 +14,8 @@ const els = {
   report: $("report"),
   error: $("error"),
   statusDot: $("status-dot"),
+  apiKey: $("api-key"),
+  apiKeyField: $("api-key-field"),
   reportActions: document.querySelector(".report-actions"),
 };
 
@@ -53,7 +55,10 @@ async function checkHealth() {
   try {
     const res = await fetch(api("/health"));
     const data = await res.json();
-    setStatus(data.status === "ok", `v${data.version}`);
+    setStatus(data.status === "ok", `v${data.version} (${data.status})`);
+    // The key is asked for only when the server requires one. It is kept in
+    // the field for this page load and never stored.
+    els.apiKeyField.hidden = !data.auth_required;
   } catch {
     setStatus(false, "offline");
   }
@@ -118,13 +123,16 @@ async function generate() {
 
   setLoading(true);
   try {
+    const headers = { "Content-Type": "application/json" };
+    if (els.apiKey.value) headers["X-API-Key"] = els.apiKey.value;
     const res = await fetch(api("/generate"), {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify(body),
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || `Request failed (${res.status})`);
+    if (res.status === 401) els.apiKeyField.hidden = false;
+    if (!res.ok) throw new Error(errorText(data.detail, res.status));
     lastReport = data.report;
     renderReport(data.report);
   } catch (e) {
@@ -132,6 +140,16 @@ async function generate() {
   } finally {
     setLoading(false);
   }
+}
+
+// The API answers with a string, or with a list of field errors when the
+// request body itself is malformed.
+function errorText(detail, status) {
+  if (typeof detail === "string" && detail) return detail;
+  if (Array.isArray(detail)) {
+    return detail.map((d) => `${(d.loc || []).join(".")}: ${d.msg}`).join("; ");
+  }
+  return `Request failed (${status})`;
 }
 
 function setLoading(on) {

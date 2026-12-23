@@ -11,6 +11,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from pathlib import Path
 
+from core.retriever import default_queries
 from core.schema import ClinicalFindings
 
 
@@ -47,6 +48,24 @@ class BaseAdapter(ABC):
     @abstractmethod
     def get_report_metadata(self) -> dict[str, str]:
         """Static metadata for the domain (display name, disclaimers, etc.)."""
+
+    def get_retrieval_queries(self, section: str, findings: ClinicalFindings) -> list[str]:
+        """Queries used to retrieve evidence for one section of one report.
+
+        The default asks for the section by its title and for the case by the
+        names of its findings, and the retriever takes hits from both in
+        turn. Override it when a domain knows better what a section needs,
+        for example only the normative findings for a comparison section.
+        Returning ``[section]`` retrieves by title alone.
+
+        Args:
+            section: The section title.
+            findings: The findings the report is written from.
+
+        Returns:
+            One or more query strings, most important first.
+        """
+        return default_queries(section, findings)
 
     def extract_patient_context(self, raw: dict) -> dict:
         """Pull demographic fields out of a raw payload.

@@ -77,7 +77,9 @@ body {
 .field.grow { flex: 1; }
 .field > span { font-size: 13px; color: var(--muted); }
 
-select, textarea, button {
+.field[hidden] { display: none; }
+
+select, textarea, input, button {
   font-family: inherit;
   color: var(--text);
   background: var(--panel-2);
@@ -86,7 +88,7 @@ select, textarea, button {
   padding: 10px 12px;
   font-size: 14px;
 }
-select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+select:focus, textarea:focus, input:focus { outline: none; border-color: var(--accent); }
 
 textarea { resize: vertical; }
 textarea.code { font-family: var(--mono); font-size: 13px; min-height: 220px; flex: 1; }

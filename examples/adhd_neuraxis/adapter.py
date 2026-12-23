@@ -20,6 +20,14 @@ _KB_PATH = Path(__file__).resolve().parent / "knowledge"
 _Z_ABNORMAL = 2.0
 _Z_BORDERLINE = 1.5
 
+# What a SHAP feature is called in the prompt bracket. A SHAP value says how
+# much a feature moved this score, not whether the feature is abnormal, so a
+# driver is ungraded and carries this neutral label instead of a status.
+MODEL_DRIVER_LABEL = "model driver"
+
+# Multiplier from |SHAP| to the finding's confidence, capped at 1.0.
+_SHAP_CONFIDENCE_SCALE = 4.0
+
 
 class NeuraxisAdapter(BaseAdapter):
     def get_domain(self) -> str:
@@ -32,8 +40,9 @@ class NeuraxisAdapter(BaseAdapter):
         """Map a Neuraxis payload onto generic findings.
 
         The classifier probability becomes a finding in its own right, each
-        SHAP feature becomes a finding tagged with its attribution, and the
-        normative comparison contributes a z-scored finding when present.
+        SHAP feature becomes an ungraded finding tagged with its attribution,
+        and the normative comparison contributes a z-scored finding when
+        present.
         """
         findings: list[ClinicalFinding] = []
 
@@ -56,12 +65,9 @@ class NeuraxisAdapter(BaseAdapter):
                 ClinicalFinding(
                     name=feature["name"],
                     value=float(feature.get("value", 0.0)),
-                    status=(
-                        FindingStatus.ABNORMAL
-                        if abs(shap) >= 0.1
-                        else FindingStatus.BORDERLINE
-                    ),
-                    confidence=min(1.0, abs(shap) * 4),
+                    status=FindingStatus.UNGRADED,
+                    label=MODEL_DRIVER_LABEL,
+                    confidence=min(1.0, abs(shap) * _SHAP_CONFIDENCE_SCALE),
                     metadata={"shap_value": shap, "kind": "shap_feature"},
                 )
             )
