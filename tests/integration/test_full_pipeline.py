@@ -95,7 +95,11 @@ def test_shap_features_are_drivers_not_graded_findings():
     # A negative attribution (Cz_beta_rel pushes away from ADHD) used to be
     # written into the prompt as "borderline", a large one as "abnormal".
     assert {f.status for f in drivers} == {"ungraded"}
-    assert {f.label for f in drivers} == {"model driver"}
+    # Cz_beta_rel has a negative attribution: it lowered the score.
+    labels = {f.name: f.label for f in drivers}
+    assert "raised the score" in labels["F3_theta_rel"]
+    assert "lowered the score" in labels["Cz_beta_rel"]
+    assert all("no reference range" in label for label in labels.values())
     assert all(f not in findings.abnormal for f in drivers)
 
 
@@ -120,3 +124,11 @@ def test_returned_chunks_do_not_carry_server_paths(pipeline):
     report = pipeline.run(raw, {"age": 12, "sex": "M"})
     root = str(NeuraxisAdapter().get_knowledge_base_path().resolve().parent)
     assert root not in report.model_dump_json()
+
+
+def test_probability_is_ungraded_and_z_score_reaches_the_prompt():
+    raw = json.loads(SAMPLE.read_text())
+    findings = {f.name: f for f in NeuraxisAdapter().format_findings(raw).findings}
+    assert findings["adhd_probability"].status == "ungraded"
+    assert "model estimate" in findings["adhd_probability"].label
+    assert findings["TBR_Fz"].label == "abnormal, z-score 2.75"
