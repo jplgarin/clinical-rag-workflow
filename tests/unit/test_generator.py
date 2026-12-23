@@ -3,7 +3,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from core.generator import LLMClient, ReportGenerator, _format_findings, _safe_format
+from core.generator import (
+    LLMClient,
+    ReportGenerator,
+    _format_findings,
+    _format_patient,
+    _safe_format,
+)
 from core.schema import (
     ClinicalFinding,
     ClinicalFindings,
@@ -11,6 +17,7 @@ from core.schema import (
     PatientContext,
     ReportContext,
     RetrievedChunk,
+    Sex,
 )
 
 
@@ -146,3 +153,24 @@ def test_format_findings_writes_ungraded_without_a_label():
         findings=[ClinicalFinding(name="x", value=1.0, status=FindingStatus.UNGRADED)],
     )
     assert _format_findings(bundle) == "- x: 1.0 [ungraded]"
+
+
+@pytest.mark.parametrize(
+    ("sex", "word"),
+    [
+        (Sex.MALE, "male"),
+        (Sex.FEMALE, "female"),
+        (Sex.OTHER, "other"),
+        (Sex.UNKNOWN, "unknown"),
+        ("F", "female"),
+        ("U", "unknown"),
+    ],
+)
+def test_patient_sex_reaches_the_prompt_as_a_word(sex, word):
+    patient = PatientContext(age=9, sex=sex)
+
+    assert _format_patient(patient) == f"age 9, sex {word}, group child"
+
+
+def test_patient_sex_defaults_to_the_word_unknown():
+    assert "sex unknown" in _format_patient(PatientContext())
